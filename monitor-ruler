@@ -142,13 +142,23 @@ def save_cfg(cfg):
     os.replace(tmp, CONF_FILE)
 
 
-def install_autostart():
-    os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
-    with open(AUTOSTART, "w") as f:
-        f.write("[Desktop Entry]\nType=Application\nName=monitor-ruler\n"
-                "Comment=Re-apply the physical monitor alignment once at login\n"
-                f'Exec="{SELF}" apply --yes --delay 3\n'
+def write_autostart(path, name, comment, args):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(f"[Desktop Entry]\nType=Application\nName={name}\n"
+                f"Comment={comment}\n"
+                f'Exec="{SELF}" {args}\n'
                 "NoDisplay=true\nX-GNOME-Autostart-enabled=true\n")
+
+
+def install_autostart():
+    write_autostart(AUTOSTART, APP, "Re-apply the physical monitor alignment once at login",
+                    "apply --yes --delay 3")
+
+
+def install_warp_autostart():
+    write_autostart(WARP_AUTOSTART, APP + " warp",
+                    "Keep the pointer on its physical path across the monitor edges", "warp")
 
 
 def migrate_old_name():
@@ -165,9 +175,9 @@ def migrate_old_name():
         os.remove(old_link)
 
 
-def remove_autostart():
+def remove_autostart(path=AUTOSTART):
     try:
-        os.remove(AUTOSTART)
+        os.remove(path)
     except OSError:
         pass
 
@@ -615,8 +625,9 @@ def xrandr_apply(plan, mons, set_scale, quiet=False):
         raise RuntimeError("xrandr: " + (r.stderr.strip() or "failed"))
 
 
-def ask_keep(seconds=15):
-    """Keep / revert countdown. Reverts unless the user says keep."""
+def ask_keep(seconds=15, tick=None):
+    """Keep / revert countdown. Reverts unless the user says keep.
+    tick: called about 250 times a second meanwhile."""
     try:
         import gi
         gi.require_version("Gtk", "3.0")
@@ -626,7 +637,12 @@ def ask_keep(seconds=15):
     except Exception:
         import select
         print(f"Keep this layout? [y/N] (reverting in {seconds} s) ", end="", flush=True)
-        ok = select.select([sys.stdin], [], [], seconds)[0]
+        end, ok = time.monotonic() + seconds, []
+        while not ok and time.monotonic() < end:
+            wait = max(0, end - time.monotonic())
+            ok = select.select([sys.stdin], [], [], min(wait, 0.004) if tick else wait)[0]
+            if tick:
+                tick()
         return bool(ok) and sys.stdin.readline().strip().lower().startswith("y")
 
     dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION,
@@ -637,7 +653,7 @@ def ask_keep(seconds=15):
     dlg.set_keep_above(True)
     left = [seconds]
 
-    def tick():
+    def count():
         dlg.format_secondary_text(
             "Move the mouse across the monitor edges to try it.\n"
             f"Reverting in {left[0]} seconds.")
@@ -646,11 +662,14 @@ def ask_keep(seconds=15):
             return False
         left[0] -= 1
         return True
-    tick()
-    timer = GLib.timeout_add(1000, tick)
+    count()
+    timer = GLib.timeout_add(1000, count)
+    poll = tick and GLib.timeout_add(4, lambda: tick() or True)
     keep = dlg.run() == Gtk.ResponseType.ACCEPT
     if left[0] > 0:
         GLib.source_remove(timer)
+    if poll:
+        GLib.source_remove(poll)
     dlg.destroy()
     while Gtk.events_pending():
         Gtk.main_iteration()
@@ -662,8 +681,8 @@ def apply_layout(mons, model, mode, ref, cfg, confirm=True, quiet=False):
     say = (lambda *_a: None) if quiet else print
     was_scaled = cfg.get("applied", {}).get("mode") == "scale"
     mut = get_mutter()
-    if is_wayland() and mode == "scale":
-        raise RuntimeError("scale mode needs an X11 session; use offset mode on Wayland.")
+    if is_wayland() and mode in ("scale", "warp"):
+        raise RuntimeError(f"{mode} mode needs an X11 session; use offset mode on Wayland.")
     # On X11 the trial always goes through xrandr: a temporary change made
     # through the desktop's own service pops up the desktop's own
     # "keep these settings?" dialog on top of ours.
@@ -688,13 +707,17 @@ def apply_layout(mons, model, mode, ref, cfg, confirm=True, quiet=False):
         if confirm:
             say("Answer the desktop's own \"keep these display settings?\" dialog.")
 
-    if use_xr and confirm and not ask_keep():
-        xrandr_apply(before, mons, set_scale, quiet)
-        say("Reverted - nothing was changed.")
-        return False
+    if use_xr and confirm:
+        had_warp = stop_warp()                 # the trial shows only the mode tried
+        if not ask_keep(tick=trial_warper(mode, plan, mons, model)):
+            xrandr_apply(before, mons, set_scale, quiet)
+            if had_warp:
+                start_warp()
+            say("Reverted - nothing was changed.")
+            return False
 
     native_store = not use_xr
-    if use_xr and mode == "offset" and mut:
+    if use_xr and mode in ("offset", "warp") and mut:
         try:
             time.sleep(1.5)                    # let the desktop notice the change
             mut.apply(pos, 2)
@@ -703,13 +726,21 @@ def apply_layout(mons, model, mode, ref, cfg, confirm=True, quiet=False):
             say(f"  (could not store it in the display settings: {e})")
     if native_store:
         remove_autostart()
-        say("Saved in the desktop's own display settings - nothing needs to run at login.")
+        say("Saved in the desktop's own display settings" +
+            ("." if mode == "warp" else " - nothing needs to run at login."))
     else:
         install_autostart()
         say(f"Saved. A one-shot login entry re-applies it: {AUTOSTART}")
     cfg["layout"] = dict(model, mode=mode, reference=ref)
     cfg["applied"] = {"mode": mode, "via": "display-settings" if native_store else "xrandr"}
     save_cfg(cfg)
+    if mode == "warp":
+        install_warp_autostart()
+        start_warp()
+        say(f"The warp helper is running and starts at every login: {WARP_AUTOSTART}")
+    else:
+        stop_warp()
+        remove_autostart(WARP_AUTOSTART)
     return True
 
 
@@ -838,6 +869,44 @@ def warp_pid():
             return None
 
 
+def start_warp():
+    """Start the helper in the background unless it already runs."""
+    if warp_pid():
+        return
+    subprocess.Popen([sys.executable, SELF, "warp"], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def stop_warp():
+    """Stop the helper. Returns True if it was running."""
+    pid = warp_pid()
+    if not pid:
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    for _ in range(50):
+        if not warp_pid():
+            break
+        time.sleep(0.02)
+    return True
+
+
+def trial_warper(mode, rects, mons, model):
+    """For the keep/revert countdown: a poll function that corrects the
+    pointer in warp mode, so the trial shows what warp mode does."""
+    if mode != "warp":
+        return None
+    try:
+        warper = Warper(X11())
+    except (OSError, RuntimeError):
+        return None
+    warper.use(rects, phys_rects({m.name: m for m in mons}, model))
+    return warper.step
+
+
 def cmd_warp(args, cfg):
     if is_wayland():
         die("warp mode needs an X11 session; use offset mode on Wayland.")
@@ -909,33 +978,46 @@ def cmd_status(args, cfg):
     for n, l in model["links"].items():
         print("  " + describe_link(n, l))
 
-    def show(title, rects):
+    def show(title, rects, exact=False):
         print(f"\n{title}")
         for p, c, _l, e in seam_errors(mons, model, rects):
-            if e is None:
+            if exact:
+                print(f"  {p} <-> {c}: exact along the whole edge (the warp helper "
+                      "corrects the pointer)" if e else f"  {p} <-> {c}: edges do not overlap physically")
+            elif e is None:
                 print(f"  {p} <-> {c}: edges do not overlap physically")
             else:
                 print(f"  {p} <-> {c}: pointer lands {e[0]:+.1f} mm off at one end, "
                       f"{e[1]:+.1f} mm in the middle, {e[2]:+.1f} mm at the other end")
 
     now = {m.name: (m.x, m.y, m.w, m.h) for m in mons}
-    show("Current layout", now)
+    pid = warp_pid()
+    warping = bool(pid) and saved and not is_wayland()
+    show("Current layout" + ("  (warp helper running)" if warping else ""), now, exact=warping)
     was_scaled = cfg.get("applied", {}).get("mode") == "scale"
     ref = (cfg.get("layout") or {}).get("reference") or default_reference(mons)
-    for mode in ("offset", "scale"):
+    for mode in ("offset", "scale", "warp"):
         try:
             plan = plan_layout(mons, model, mode, ref, native=was_scaled)
         except ValueError as e:
             print(f"\n{mode} mode: {e}")
             continue
-        note = "sharp, no scaling" if mode == "offset" else f"uniform {next(m for m in mons if m.name == ref).dpi:.0f} DPI of {ref}"
-        show(f"With `apply --mode {mode}`  ({note})" + ("  [same as now]" if plan == now else ""), plan)
+        note = {"offset": "sharp, no scaling",
+                "scale": f"uniform {next(m for m in mons if m.name == ref).dpi:.0f} DPI of {ref}",
+                "warp": "the offset layout, sharp, plus a helper that keeps running"}[mode]
+        show(f"With `apply --mode {mode}`  ({note})" + ("  [same as now]" if plan == now else ""),
+             plan, exact=mode == "warp")
+        if mode == "warp":
+            continue
         for m in mons:
             x, y, w, h = plan[m.name]
             sc = f"  scaled x{w / m.nw:.3f}" if (w, h) != (m.nw, m.nh) else ""
             print(f"    {m.name:<10} {w}x{h}+{x}+{y}{sc}")
     ap = cfg.get("applied")
     print("\nSaved: " + (f"{ap['mode']} mode, stored via {ap['via']}" if ap else "nothing yet"))
+    print("Warp helper: " + (f"running (pid {pid})" if pid else "not running") +
+          (" - start it with `monitor-ruler warp &` or by logging in again"
+           if not pid and ap and ap["mode"] == "warp" else ""))
 
 
 # --------------------------------------------------------------------------
@@ -1060,6 +1142,9 @@ class RulerApp:
                 x = plan[m.name]
                 lines.append((f"Mode: UNIFORM DPI - this monitor renders at {x[2]} x {x[3]} "
                               f"(x{x[2] / m.nw:.3f}), seams exact", 1, BLUE))
+            elif self.mode == "warp":
+                lines.append(("Mode: WARP - sharp, seams exact; a small helper keeps running "
+                              "to correct the pointer", 1, BLUE))
             else:
                 lines.append((f"Mode: OFFSET ONLY - sharp, seams exact in the middle, "
                               f"up to {w:.1f} mm off at the ends", 1, BLUE))
@@ -1192,10 +1277,11 @@ class RulerApp:
             self.cfg.setdefault("sizes", {})[m.name] = round(m.diag, 2)
             self.changed()
         elif key in (Gdk.KEY_m, Gdk.KEY_M):
-            self.mode = "scale" if self.mode == "offset" else "offset"
+            order = ("offset", "scale", "warp")
+            self.mode = order[(order.index(self.mode) + 1) % len(order)]
             self.changed()
-            if self.mode == "scale" and is_wayland():
-                self.mode, self.msg = "offset", "Uniform DPI mode needs an X11 session"
+            if self.mode != "offset" and is_wayland():
+                self.mode, self.msg = "offset", "Uniform DPI and warp modes need an X11 session"
         elif key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             self.apply()
         return True
@@ -1274,7 +1360,9 @@ def cmd_apply(args, cfg):
             print(f"  {m.name:<10} {w}x{h}+{x}+{y}" + (f"  scaled x{w / m.nw:.4f}" if (w, h) != (m.nw, m.nh) else ""))
         if not is_wayland():
             print("  xrandr equivalent: " + " ".join(xrandr_cmd(plan, mons, mode == "scale" or was_scaled)))
-        print(f"  worst seam error: {worst(mons, model, plan):.1f} mm")
+        w = worst(mons, model, plan)
+        print("  worst seam error: " + (f"none with the warp helper ({w:.1f} mm without it)"
+                                        if mode == "warp" else f"{w:.1f} mm"))
         return
     try:
         apply_layout(mons, model, mode, ref, cfg, confirm=not args.yes, quiet=args.yes)
@@ -1322,13 +1410,19 @@ def cmd_reset(args, cfg):
             xrandr_apply(plan_layout(mons, model, "offset", native=True), mons, True)
         except Exception as e:
             print(f"{APP}: could not remove the scaling: {e}", file=sys.stderr)
+    stop_warp()
     remove_autostart()
+    remove_autostart(WARP_AUTOSTART)
+    for path in (CONF_FILE, WARP_LOCK):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
     try:
-        os.remove(CONF_FILE)
         os.rmdir(CONF_DIR)
     except OSError:
         pass
-    print("Removed the saved measurement and the login entry. "
+    print("Removed the saved measurement, stopped the warp helper and removed the login entries. "
           "The monitor positions stay as they are; change them in the Display settings.")
 
 
@@ -1353,10 +1447,10 @@ def main():
     sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
     sub.add_parser("status", help="show monitors, DPI, seams and what each mode would do")
     p = sub.add_parser("ruler", help="interactive on-screen rulers (the main tool)")
-    p.add_argument("--mode", choices=("offset", "scale"))
+    p.add_argument("--mode", choices=("offset", "scale", "warp"))
     p.add_argument("--reference", metavar="NAME", help="scale mode: monitor whose DPI all others take")
     p = sub.add_parser("apply", help="apply the saved layout")
-    p.add_argument("--mode", choices=("offset", "scale"))
+    p.add_argument("--mode", choices=("offset", "scale", "warp"))
     p.add_argument("--reference", metavar="NAME", help="scale mode: monitor whose DPI all others take")
     p.add_argument("--yes", action="store_true", help="no keep/revert question (for login scripts)")
     p.add_argument("--delay", type=float, default=0, metavar="SEC", help="wait before applying")
@@ -1366,7 +1460,8 @@ def main():
     p.add_argument("--offset", type=float, metavar="MM")
     p.add_argument("--diagonal", type=float, metavar="INCHES")
     p.add_argument("--size", metavar="WxH")
-    sub.add_parser("reset", help="forget everything, remove scaling and the login entry")
+    sub.add_parser("reset", help="forget everything, remove scaling, stop the warp helper "
+                   "and remove the login entries")
     sub.add_parser("warp", help="run the warp-mode helper in the foreground (Ctrl+C stops it)")
     sub.add_parser("install", help="link the script into ~/.local/bin")
     sub.add_parser("help", help="the full guide")
