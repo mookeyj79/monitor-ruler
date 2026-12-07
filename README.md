@@ -1,4 +1,4 @@
-# monitor-align
+# monitor-ruler
 
 A LittleBigMouse-style helper for Linux Mint, Debian and Ubuntu. It shows
 real-world rulers on every screen, you slide them until they line up across the
@@ -25,10 +25,10 @@ physical size and position; they show a 27" 1440p monitor between two 21.5"
 ## Usage
 
 ```sh
-./monitor-align status     # what you have, and how far off the seams are (read-only)
-./monitor-align ruler      # the interactive rulers
-./monitor-align help       # the full guide
-./monitor-align install    # optional: link into ~/.local/bin
+./monitor-ruler status     # what you have, and how far off the seams are (read-only)
+./monitor-ruler ruler      # the interactive rulers
+./monitor-ruler help       # the full guide
+./monitor-ruler install    # optional: link into ~/.local/bin
 ```
 
 Two modes, switched with `M` in the ruler:

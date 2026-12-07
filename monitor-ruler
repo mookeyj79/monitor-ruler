@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""monitor-align - line monitors up by their real, physical size.
+"""monitor-ruler - line monitors up by their real, physical size.
 
 A LittleBigMouse-style helper for Linux Mint, Debian and Ubuntu. It draws
 real-world rulers on every screen, lets you slide them until they line up
@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 
-APP = "monitor-align"
+APP = "monitor-ruler"
 CONF_DIR = os.path.join(
     os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), APP)
 CONF_FILE = os.path.join(CONF_DIR, "config.json")
@@ -28,7 +28,7 @@ AUTOSTART = os.path.join(
 SELF = os.path.realpath(__file__)
 
 GUIDE = """\
-monitor-align - make the mouse cross between monitors where you expect it to
+monitor-ruler - make the mouse cross between monitors where you expect it to
 ============================================================================
 
 WHY
@@ -40,7 +40,7 @@ WHY
 QUICK START
   1. Put the monitors in the right order in the normal Display settings
      (which one is left, right, above, below). Rough is fine.
-  2. Run:   monitor-align ruler
+  2. Run:   monitor-ruler ruler
      Every screen shows rulers in real centimetres plus blue guide lines
      every 5 cm.
   3. Click a screen (or press Tab) and slide its ruler with the arrow keys
@@ -76,22 +76,22 @@ THE TWO MODES
            X11 only. Display settings cannot store this, so a one-shot
            autostart entry re-applies it at login (it runs for a moment and
            exits). If the desktop resets the layout after a monitor was
-           unplugged or woke up, run `monitor-align apply --yes`.
+           unplugged or woke up, run `monitor-ruler apply --yes`.
 
 COMMANDS
-  monitor-align status            show monitors, DPI, seams and what each
+  monitor-ruler status            show monitors, DPI, seams and what each
                                   mode would do (changes nothing)
-  monitor-align ruler             the interactive rulers
-  monitor-align apply             apply the saved layout   (--mode, --yes,
+  monitor-ruler ruler             the interactive rulers
+  monitor-ruler apply             apply the saved layout   (--mode, --yes,
                                   --reference NAME, --dry-run)
-  monitor-align set NAME ...      set values by hand:
+  monitor-ruler set NAME ...      set values by hand:
                                     --offset MM      offset to its neighbour
                                     --diagonal IN    real diagonal in inches
                                     --size WxH       real size in mm
-  monitor-align reset             forget everything, remove scaling and the
+  monitor-ruler reset             forget everything, remove scaling and the
                                   autostart entry
-  monitor-align install           link the script into ~/.local/bin
-  monitor-align help              this text
+  monitor-ruler install           link the script into ~/.local/bin
+  monitor-ruler help              this text
 
 NOTES
   * Bezels: the pointer cannot travel through a gap, so monitors always
@@ -103,8 +103,8 @@ NOTES
     not supported - use their own display settings.
   * Needs: xrandr (X11), python3-gi and gir1.2-gtk-3.0 - all installed by
     default on Mint, Ubuntu and Debian desktops.
-  * Files: ~/.config/monitor-align/config.json and, in scale mode only,
-    ~/.config/autostart/monitor-align.desktop
+  * Files: ~/.config/monitor-ruler/config.json and, in scale mode only,
+    ~/.config/autostart/monitor-ruler.desktop
 """
 
 
@@ -142,10 +142,24 @@ def save_cfg(cfg):
 def install_autostart():
     os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
     with open(AUTOSTART, "w") as f:
-        f.write("[Desktop Entry]\nType=Application\nName=monitor-align\n"
+        f.write("[Desktop Entry]\nType=Application\nName=monitor-ruler\n"
                 "Comment=Re-apply the physical monitor alignment once at login\n"
                 f'Exec="{SELF}" apply --yes --delay 3\n'
                 "NoDisplay=true\nX-GNOME-Autostart-enabled=true\n")
+
+
+def migrate_old_name():
+    """Carry settings over from the old name, monitor-align."""
+    old_dir = os.path.join(os.path.dirname(CONF_DIR), "monitor-align")
+    if os.path.isdir(old_dir) and not os.path.exists(CONF_DIR):
+        os.rename(old_dir, CONF_DIR)
+    old_autostart = os.path.join(os.path.dirname(AUTOSTART), "monitor-align.desktop")
+    if os.path.exists(old_autostart):
+        os.remove(old_autostart)
+        install_autostart()
+    old_link = os.path.expanduser("~/.local/bin/monitor-align")
+    if os.path.islink(old_link) and not os.path.exists(old_link):
+        os.remove(old_link)
 
 
 def remove_autostart():
@@ -655,13 +669,13 @@ def cmd_status(args, cfg):
             lay += f"  (scaled x{m.w / m.nw:.3f})"
         print(f"  {m.name:<10} {f'{m.nw}x{m.nh}':<11} {size:<24} {m.dpi:>6.1f}   {lay}")
     if any(m.guessed for m in mons):
-        print("\n  ? = size unknown, 96 DPI assumed. Fix: monitor-align set NAME --diagonal INCHES")
+        print("\n  ? = size unknown, 96 DPI assumed. Fix: monitor-ruler set NAME --diagonal INCHES")
     if len(mons) < 2:
         print("\nOnly one monitor - nothing to align.")
         return
 
     print("\nPhysical arrangement  (" + ("your saved measurement" if saved else
-          "ESTIMATED from the current layout - run `monitor-align ruler` to measure") + ")\n")
+          "ESTIMATED from the current layout - run `monitor-ruler ruler` to measure") + ")\n")
     for n, l in model["links"].items():
         print("  " + describe_link(n, l))
 
@@ -889,7 +903,7 @@ class RulerApp:
             self.wins[m.name] = win
         if not self.wins:
             die("could not match any screen.")
-        secs = os.environ.get("MONITOR_ALIGN_AUTOQUIT")
+        secs = os.environ.get("MONITOR_RULER_AUTOQUIT")
         if secs:
             from gi.repository import GLib
             GLib.timeout_add(int(float(secs) * 1000), Gtk.main_quit)
@@ -993,7 +1007,7 @@ def cmd_ruler(args, cfg):
     app = RulerApp(mons, model, mode, ref, cfg, saved)
     app.run()
     if app.kept:
-        print("Layout applied. Run `monitor-align ruler` again any time to check or refine it.")
+        print("Layout applied. Run `monitor-ruler ruler` again any time to check or refine it.")
     else:
         print("Nothing was changed.")
 
@@ -1010,7 +1024,7 @@ def cmd_apply(args, cfg):
     lay = cfg.get("layout") or {}
     if args.yes and not saved and not args.mode:
         print(f"{APP}: the monitor arrangement differs from the saved one - nothing applied. "
-              "Run `monitor-align ruler`.")
+              "Run `monitor-ruler ruler`.")
         return
     mode = args.mode or (lay.get("mode") if saved else None) or "offset"
     ref = args.reference or (lay.get("reference") if saved else None) or default_reference(mons)
@@ -1067,7 +1081,7 @@ def cmd_set(args, cfg):
     print(f"{m.name}: {m.mm_w:.0f} x {m.mm_h:.0f} mm, {m.dpi:.1f} DPI")
     if args.name in model["links"]:
         print(describe_link(args.name, model["links"][args.name]))
-    print("Saved. Run `monitor-align apply` to use it.")
+    print("Saved. Run `monitor-ruler apply` to use it.")
 
 
 def cmd_reset(args, cfg):
@@ -1105,7 +1119,7 @@ def cmd_install(args, cfg):
 def main():
     ap = argparse.ArgumentParser(
         prog=APP, description="Line monitors up by their real, physical size so the mouse "
-        "crosses between them seamlessly. Run `monitor-align help` for the full guide.")
+        "crosses between them seamlessly. Run `monitor-ruler help` for the full guide.")
     sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
     sub.add_parser("status", help="show monitors, DPI, seams and what each mode would do")
     p = sub.add_parser("ruler", help="interactive on-screen rulers (the main tool)")
@@ -1129,10 +1143,11 @@ def main():
     if args.cmd == "help":
         print(GUIDE)
         return
+    migrate_old_name()
     cfg = load_cfg()
     if not args.cmd:
         cmd_status(args, cfg)
-        print("\nNext: `monitor-align ruler` to measure and align, `monitor-align help` for the guide.")
+        print("\nNext: `monitor-ruler ruler` to measure and align, `monitor-ruler help` for the guide.")
         return
     {"status": cmd_status, "ruler": cmd_ruler, "apply": cmd_apply, "set": cmd_set,
      "reset": cmd_reset, "install": cmd_install}[args.cmd](args, cfg)
