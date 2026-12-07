@@ -14,6 +14,7 @@ import math
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -25,6 +26,8 @@ CONF_FILE = os.path.join(CONF_DIR, "config.json")
 AUTOSTART = os.path.join(
     os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
     "autostart", APP + ".desktop")
+WARP_AUTOSTART = os.path.join(os.path.dirname(AUTOSTART), APP + "-warp.desktop")
+WARP_LOCK = os.path.join(CONF_DIR, "warp.pid")
 SELF = os.path.realpath(__file__)
 
 GUIDE = """\
@@ -202,9 +205,11 @@ RE_OUT = re.compile(r"^(\S+) connected (primary )?(\d+)x(\d+)\+(-?\d+)\+(-?\d+) 
 RE_CUR = re.compile(r"^\s+(\d+)x(\d+)\S*\s.*\*")
 
 
-def xrandr_text():
+def xrandr_text(current=False):
+    """current: the layout as the server has it, without probing the outputs."""
     try:
-        r = subprocess.run(["xrandr", "--query"], capture_output=True, text=True)
+        r = subprocess.run(["xrandr", "--current" if current else "--query"],
+                           capture_output=True, text=True)
     except FileNotFoundError:
         die("xrandr not found - install it with: sudo apt install x11-xserver-utils")
     if r.returncode:
@@ -335,7 +340,8 @@ def get_mutter():
     return _mutter
 
 
-def read_monitors(cfg):
+def read_monitors(cfg, xr=None):
+    """xr: xrandr output already read, instead of running xrandr again."""
     if is_wayland():
         mut = get_mutter()
         if not mut:
@@ -343,7 +349,7 @@ def read_monitors(cfg):
                 "Use your desktop's display settings, or log in to an X11/Xorg session.")
         mons = mut.read(edid_mm)
     else:
-        mons = parse_xrandr(xrandr_text())
+        mons = parse_xrandr(xr if xr is not None else xrandr_text())
     if not mons:
         die("no enabled monitors found.")
     for m in mons:
@@ -705,6 +711,163 @@ def apply_layout(mons, model, mode, ref, cfg, confirm=True, quiet=False):
     cfg["applied"] = {"mode": mode, "via": "display-settings" if native_store else "xrandr"}
     save_cfg(cfg)
     return True
+
+
+# --------------------------------------------------------------------------
+# the warp helper: keeps the pointer on its physical path across the seams
+# --------------------------------------------------------------------------
+
+BUTTONS = 0x1f00                               # Button1Mask .. Button5Mask
+
+
+class X11:
+    """The few Xlib calls the warp helper needs, through ctypes."""
+
+    def __init__(self):
+        import ctypes as C
+        import ctypes.util
+        try:
+            lib = C.CDLL("libX11.so.6")
+        except OSError:
+            lib = C.CDLL(ctypes.util.find_library("X11") or "libX11.so")
+        U, I = C.POINTER(C.c_ulong), C.POINTER(C.c_int)
+        lib.XOpenDisplay.argtypes, lib.XOpenDisplay.restype = [C.c_char_p], C.c_void_p
+        lib.XDefaultRootWindow.argtypes, lib.XDefaultRootWindow.restype = [C.c_void_p], C.c_ulong
+        lib.XQueryPointer.argtypes = [C.c_void_p, C.c_ulong, U, U, I, I, I, I, C.POINTER(C.c_uint)]
+        lib.XWarpPointer.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong, C.c_int, C.c_int,
+                                     C.c_uint, C.c_uint, C.c_int, C.c_int]
+        lib.XFlush.argtypes = [C.c_void_p]
+        self.lib, self.C = lib, C
+        self.dpy = lib.XOpenDisplay(None)
+        if not self.dpy:
+            raise RuntimeError("cannot open the X display")
+        self.root = lib.XDefaultRootWindow(self.dpy)
+        self.out = [C.c_ulong(), C.c_ulong(), C.c_int(), C.c_int(), C.c_int(), C.c_int(), C.c_uint()]
+        self.refs = [C.byref(v) for v in self.out]
+
+    def pointer(self):
+        """(x, y, button mask), or None while the pointer is on another screen."""
+        if not self.lib.XQueryPointer(self.dpy, self.root, *self.refs):
+            return None
+        return self.out[2].value, self.out[3].value, self.out[6].value
+
+    def warp(self, x, y):
+        self.lib.XWarpPointer(self.dpy, 0, self.root, 0, 0, 0, 0, x, y)
+        self.lib.XFlush(self.dpy)
+
+
+class Warper:
+    """Polls the pointer and moves it onto its physical path when it has
+    crossed a seam. Corrects nothing until use() gives it a layout."""
+
+    def __init__(self, x11):
+        self.x11, self.rects, self.phys, self.prev, self.settle = x11, None, None, None, 0.0
+
+    def use(self, rects, phys):
+        self.rects, self.phys, self.prev = rects, phys, None
+
+    def step(self):
+        """One poll. Returns True if the pointer moved since the last one."""
+        p = self.x11.pointer()
+        if p is None:
+            self.prev = None
+            return False
+        cur, prev, buttons = p[:2], self.prev, p[2] & BUTTONS
+        self.prev = cur
+        if cur == prev:
+            return False
+        # Leave drags alone, and the moment just after our own warp.
+        if prev is None or not self.rects or buttons or time.monotonic() < self.settle:
+            return True
+        hit = seam_warp(self.rects, self.phys, prev, cur)
+        if hit and hit[1:] != cur:
+            self.x11.warp(*hit[1:])
+            self.prev, self.settle = hit[1:], time.monotonic() + 0.02
+        return True
+
+
+def warp_geometry(cfg, xr):
+    """(layout rects, physical rects) to correct with, or (None, reason)."""
+    try:
+        mons = read_monitors(cfg, xr)
+        model, saved = load_model(mons, cfg)
+    except SystemExit:
+        return None, "cannot read the monitors"
+    if len(mons) < 2:
+        return None, "only one monitor"
+    if not saved:
+        return None, "the arrangement differs from the saved measurement"
+    by = {m.name: m for m in mons}
+    return {m.name: (m.x, m.y, m.w, m.h) for m in mons}, phys_rects(by, model)
+
+
+def take_warp_lock():
+    """The single-copy lock, held for the life of the process; None if
+    another copy holds it."""
+    import fcntl
+    os.makedirs(CONF_DIR, exist_ok=True)
+    f = open(WARP_LOCK, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    f.seek(0)
+    f.truncate()
+    f.write(f"{os.getpid()}\n")
+    f.flush()
+    return f
+
+
+def warp_pid():
+    """The running helper's process id, or None."""
+    import fcntl
+    try:
+        f = open(WARP_LOCK)
+    except OSError:
+        return None
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return None                        # nobody holds it
+        except OSError:
+            pass
+        try:
+            return int(f.read().strip())
+        except ValueError:
+            return None
+
+
+def cmd_warp(args, cfg):
+    if is_wayland():
+        die("warp mode needs an X11 session; use offset mode on Wayland.")
+    lock = take_warp_lock()
+    if not lock:
+        die(f"the warp helper is already running (pid {warp_pid()}).")
+    try:
+        warper = Warper(X11())
+    except (OSError, RuntimeError) as e:
+        die(f"cannot talk to the X server: {e}")
+    seen, state, check, moved = None, None, 0.0, 0.0
+    while True:
+        now = time.monotonic()
+        if now >= check:                       # hotplug, xrandr, a new measurement
+            check = now + 2
+            try:
+                key = (xrandr_text(current=True), os.stat(CONF_FILE).st_mtime)
+            except (SystemExit, OSError):
+                key = None
+            if key != seen:
+                seen = key
+                rects, phys = warp_geometry(load_cfg(), key[0]) if key else (None, "no saved measurement")
+                warper.use(rects, phys if rects else None)
+                new = "correcting the pointer at the seams" if rects else f"paused: {phys}"
+                if new != state:
+                    print(f"{APP} warp: {new}", flush=True)
+                    state = new
+        if warper.step():
+            moved = now
+        time.sleep(0.004 if now - moved < 1 else 0.05)     # 250 Hz while moving
 
 
 # --------------------------------------------------------------------------
@@ -1204,6 +1367,7 @@ def main():
     p.add_argument("--diagonal", type=float, metavar="INCHES")
     p.add_argument("--size", metavar="WxH")
     sub.add_parser("reset", help="forget everything, remove scaling and the login entry")
+    sub.add_parser("warp", help="run the warp-mode helper in the foreground (Ctrl+C stops it)")
     sub.add_parser("install", help="link the script into ~/.local/bin")
     sub.add_parser("help", help="the full guide")
     args = ap.parse_args()
@@ -1217,7 +1381,7 @@ def main():
         print("\nNext: `monitor-ruler ruler` to measure and align, `monitor-ruler help` for the guide.")
         return
     {"status": cmd_status, "ruler": cmd_ruler, "apply": cmd_apply, "set": cmd_set,
-     "reset": cmd_reset, "install": cmd_install}[args.cmd](args, cfg)
+     "reset": cmd_reset, "warp": cmd_warp, "install": cmd_install}[args.cmd](args, cfg)
 
 
 if __name__ == "__main__":
