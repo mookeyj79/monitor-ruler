@@ -512,6 +512,73 @@ def worst(mons, model, rects):
     return max((abs(v) for *_x, e in seam_errors(mons, model, rects) if e for v in e), default=0.0)
 
 
+def phys_rects(by, model):
+    """Every monitor's physical rectangle {name: (x, y, w, h)} in mm."""
+    P = phys_positions(by, model)
+    return {n: P[n] + (by[n].mm_w, by[n].mm_h) for n in P}
+
+
+def mon_at(rects, x, y):
+    for n, (rx, ry, rw, rh) in rects.items():
+        if rx <= x < rx + rw and ry <= y < ry + rh:
+            return n
+    return None
+
+
+def seam_warp(rects, phys, prev, cur, inset=1):
+    """Where the pointer belongs after moving from `prev` to `cur` across a
+    seam. Pure maths, no X calls: rects are layout rectangles in pixels, phys
+    the physical ones in mm, both {name: (x, y, w, h)}.
+
+    Returns None when there is nothing to correct (no crossing, or a jump to
+    a monitor that does not share the edge the path left by), else (name, x,
+    y): `inset` pixels inside the monitor that physically lies across that
+    edge at that spot, or on the edge it left by if no monitor lies there."""
+    a, b = mon_at(rects, *prev), mon_at(rects, *cur)
+    if a is None or b is None or a == b:
+        return None
+    ax, ay, aw, ah = rects[a]
+    p, d = (prev[0] + 0.5, prev[1] + 0.5), (cur[0] - prev[0], cur[1] - prev[1])
+    exits = []                                 # (path fraction, side) per edge crossed
+    if d[0] > 0 and cur[0] >= ax + aw:
+        exits.append(((ax + aw - p[0]) / d[0], "right"))
+    if d[0] < 0 and cur[0] < ax:
+        exits.append(((ax - p[0]) / d[0], "left"))
+    if d[1] > 0 and cur[1] >= ay + ah:
+        exits.append(((ay + ah - p[1]) / d[1], "below"))
+    if d[1] < 0 and cur[1] < ay:
+        exits.append(((ay - p[1]) / d[1], "above"))
+    if not exits:
+        return None
+    t, side = min(exits)
+    i = 1 if side in ("left", "right") else 0  # coordinate along the edge
+    j, far = 1 - i, side in ("right", "below")
+    ra, rb, pa = rects[a], rects[b], phys[a]
+    along = min(max(p[i] + t * d[i], ra[i]), ra[i] + ra[i + 2])
+    edge = ra[j] + (ra[j + 2] if far else 0)
+    if (rb[j] if far else rb[j] + rb[j + 2]) != edge or not rb[i] <= along <= rb[i] + rb[i + 2]:
+        return None                            # a jump, not a crossing
+    mm = pa[i] + (along - ra[i]) * pa[i + 2] / ra[i + 2]
+    edge_mm = pa[j] + (pa[j + 2] if far else 0)
+    best = None
+    for n, pc in phys.items():
+        if n == a or abs((pc[j] if far else pc[j] + pc[j + 2]) - edge_mm) > 0.5:
+            continue
+        depth = min(mm - pc[i], pc[i] + pc[i + 2] - mm)
+        if depth >= 0 and (best is None or depth > best[0]):
+            best = (depth, n)
+    if best:
+        n = best[1]
+        r, pc = rects[n], phys[n]
+        pos = r[i] + (mm - pc[i]) * r[i + 2] / pc[i + 2]
+        across = r[j] + inset if far else r[j] + r[j + 2] - 1 - inset
+    else:                                      # nothing physically there: stay on a
+        n, r, pos = a, ra, along
+        across = edge - 1 if far else edge
+    pos = min(max(math.floor(pos), r[i]), r[i] + r[i + 2] - 1)
+    return (n, across, pos) if i == 1 else (n, pos, across)
+
+
 # --------------------------------------------------------------------------
 # applying a layout
 # --------------------------------------------------------------------------
