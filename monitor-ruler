@@ -4,7 +4,8 @@
 A LittleBigMouse-style helper for Linux Mint, Debian and Ubuntu. It draws
 real-world rulers on every screen, lets you slide them until they line up
 across the bezels, then writes a matching layout into the display settings.
-Nothing keeps running afterwards.
+Nothing keeps running afterwards, except the small pointer helper of warp
+mode if you choose that mode.
 """
 
 import argparse
@@ -59,11 +60,11 @@ RULER KEYS
   C                centre the monitor on its neighbour
   [  ]             shrink / grow the ruler if it does not match a real
                    ruler held against the screen (fixes a wrong EDID size)
-  M                switch mode: offset only <-> uniform DPI
+  M                switch mode: offset -> uniform DPI -> warp
   Enter            apply (with keep / revert countdown)
   Esc or Q         quit without changing anything
 
-THE TWO MODES
+THE THREE MODES
   offset   Monitors keep their native resolution, nothing is scaled, the
            picture stays perfectly sharp. The seam is exact in the middle
            of the shared edge and drifts slightly towards its ends when the
@@ -81,6 +82,21 @@ THE TWO MODES
            exits). If the desktop resets the layout after a monitor was
            unplugged or woke up, run `monitor-ruler apply --yes`.
 
+  warp     The offset layout - native resolution, perfectly sharp - plus a
+           small helper that watches the pointer and, when it crosses a
+           seam, moves it to the matching physical spot on the other
+           monitor. Seams are exact along their whole length. Where nothing
+           physically lies across the edge, the pointer stops at the edge
+           instead of jumping. Drags are left alone, and so is a pointer
+           that a program moves.
+           X11 only. Unlike the other modes, this one keeps a process
+           running: `monitor-ruler warp`, started at login by
+           ~/.config/autostart/monitor-ruler-warp.desktop. It wakes about
+           250 times a second while the mouse moves and 20 times while it
+           rests, and pauses by itself while the monitor arrangement
+           differs from the measured one. Switching to another mode, or
+           `reset`, stops it and removes the login entry.
+
 COMMANDS
   monitor-ruler status            show monitors, DPI, seams and what each
                                   mode would do (changes nothing)
@@ -91,8 +107,10 @@ COMMANDS
                                     --offset MM      offset to its neighbour
                                     --diagonal IN    real diagonal in inches
                                     --size WxH       real size in mm
-  monitor-ruler reset             forget everything, remove scaling and the
-                                  autostart entry
+  monitor-ruler warp              run the warp-mode helper in the foreground
+                                  (Ctrl+C stops it; normally it starts at login)
+  monitor-ruler reset             forget everything, remove scaling, stop the
+                                  warp helper and remove the autostart entries
   monitor-ruler install           link the script into ~/.local/bin
   monitor-ruler help              this text
 
@@ -106,8 +124,11 @@ NOTES
     not supported - use their own display settings.
   * Needs: xrandr (X11), python3-gi and gir1.2-gtk-3.0 - all installed by
     default on Mint, Ubuntu and Debian desktops.
-  * Files: ~/.config/monitor-ruler/config.json and, in scale mode only,
-    ~/.config/autostart/monitor-ruler.desktop
+  * Files: ~/.config/monitor-ruler/config.json; in scale mode (and offset
+    or warp mode on desktops without their own display settings service)
+    ~/.config/autostart/monitor-ruler.desktop; in warp mode
+    ~/.config/autostart/monitor-ruler-warp.desktop and
+    ~/.config/monitor-ruler/warp.pid
 """
 
 
