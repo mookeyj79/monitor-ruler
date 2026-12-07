@@ -541,17 +541,18 @@ def mon_at(rects, x, y):
     return None
 
 
-def seam_warp(rects, phys, prev, cur, inset=1):
+def seam_warp(rects, phys, prev, cur, inset=1, jump=200):
     """Where the pointer belongs after moving from `prev` to `cur` across a
     seam. Pure maths, no X calls: rects are layout rectangles in pixels, phys
     the physical ones in mm, both {name: (x, y, w, h)}.
 
-    Returns None when there is nothing to correct (no crossing, or a jump to
-    a monitor that does not share the edge the path left by), else (name, x,
-    y): `inset` pixels inside the monitor that physically lies across that
-    edge at that spot, or on the edge it left by if no monitor lies there."""
+    Returns None when there is nothing to correct: no crossing, or a jump
+    (longer than `jump` pixels, or to a monitor that does not share the edge
+    the path left by) - a program moving the pointer, not the hand. Else
+    (name, x, y): `inset` pixels inside the monitor that physically lies
+    across that edge at that spot, or on the edge it left by if none does."""
     a, b = mon_at(rects, *prev), mon_at(rects, *cur)
-    if a is None or b is None or a == b:
+    if a is None or b is None or a == b or max(abs(cur[0] - prev[0]), abs(cur[1] - prev[1])) > jump:
         return None
     ax, ay, aw, ah = rects[a]
     p, d = (prev[0] + 0.5, prev[1] + 0.5), (cur[0] - prev[0], cur[1] - prev[1])

@@ -150,6 +150,15 @@ class SeamWarp(unittest.TestCase):
         self.assertIsNone(mr.seam_warp(self.rects, self.phys, (h[0] + 5, h[1] + 900),
                                        (d[0] + 5, d[1] + 500)))
 
+    def test_no_correction_for_a_long_jump_over_a_seam(self):
+        # A program moving the pointer, not a hand: from the portrait
+        # monitor's edge to the middle of the 27" one, where a hand-made
+        # crossing at that height would be clamped.
+        h, d = self.rects["HDMI-1"], self.rects["DP-1"]
+        lo, _hi = self.shared_rows("DP-1", "HDMI-1")
+        prev, cur = (h[0] + h[2] - 1, lo + 2), (d[0] + 900, lo + 400)
+        self.assertIsNone(mr.seam_warp(self.rects, self.phys, prev, cur))
+
     def test_no_correction_off_every_monitor(self):
         self.assertIsNone(mr.seam_warp(self.rects, self.phys, (-5, -5), (10, 10)))
 
