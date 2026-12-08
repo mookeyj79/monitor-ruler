@@ -4,7 +4,8 @@
 A LittleBigMouse-style helper for Linux Mint, Debian and Ubuntu. It draws
 real-world rulers on every screen, lets you slide them until they line up
 across the bezels, then writes a matching layout into the display settings.
-Nothing keeps running afterwards.
+Nothing keeps running afterwards, except the small pointer helper of warp
+mode if you choose that mode.
 """
 
 import argparse
@@ -14,6 +15,7 @@ import math
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -25,6 +27,8 @@ CONF_FILE = os.path.join(CONF_DIR, "config.json")
 AUTOSTART = os.path.join(
     os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
     "autostart", APP + ".desktop")
+WARP_AUTOSTART = os.path.join(os.path.dirname(AUTOSTART), APP + "-warp.desktop")
+WARP_LOCK = os.path.join(CONF_DIR, "warp.pid")
 SELF = os.path.realpath(__file__)
 
 GUIDE = """\
@@ -56,11 +60,11 @@ RULER KEYS
   C                centre the monitor on its neighbour
   [  ]             shrink / grow the ruler if it does not match a real
                    ruler held against the screen (fixes a wrong EDID size)
-  M                switch mode: offset only <-> uniform DPI
+  M                switch mode: offset -> uniform DPI -> warp
   Enter            apply (with keep / revert countdown)
   Esc or Q         quit without changing anything
 
-THE TWO MODES
+THE THREE MODES
   offset   Monitors keep their native resolution, nothing is scaled, the
            picture stays perfectly sharp. The seam is exact in the middle
            of the shared edge and drifts slightly towards its ends when the
@@ -78,6 +82,21 @@ THE TWO MODES
            exits). If the desktop resets the layout after a monitor was
            unplugged or woke up, run `monitor-ruler apply --yes`.
 
+  warp     The offset layout - native resolution, perfectly sharp - plus a
+           small helper that watches the pointer and, when it crosses a
+           seam, moves it to the matching physical spot on the other
+           monitor. Seams are exact along their whole length. Where nothing
+           physically lies across the edge, the pointer stops at the edge
+           instead of jumping. Drags are left alone, and so is a pointer
+           that a program moves.
+           X11 only. Unlike the other modes, this one keeps a process
+           running: `monitor-ruler warp`, started at login by
+           ~/.config/autostart/monitor-ruler-warp.desktop. It wakes about
+           250 times a second while the mouse moves and 20 times while it
+           rests, and pauses by itself while the monitor arrangement
+           differs from the measured one. Switching to another mode, or
+           `reset`, stops it and removes the login entry.
+
 COMMANDS
   monitor-ruler status            show monitors, DPI, seams and what each
                                   mode would do (changes nothing)
@@ -88,8 +107,10 @@ COMMANDS
                                     --offset MM      offset to its neighbour
                                     --diagonal IN    real diagonal in inches
                                     --size WxH       real size in mm
-  monitor-ruler reset             forget everything, remove scaling and the
-                                  autostart entry
+  monitor-ruler warp              run the warp-mode helper in the foreground
+                                  (Ctrl+C stops it; normally it starts at login)
+  monitor-ruler reset             forget everything, remove scaling, stop the
+                                  warp helper and remove the autostart entries
   monitor-ruler install           link the script into ~/.local/bin
   monitor-ruler help              this text
 
@@ -103,8 +124,11 @@ NOTES
     not supported - use their own display settings.
   * Needs: xrandr (X11), python3-gi and gir1.2-gtk-3.0 - all installed by
     default on Mint, Ubuntu and Debian desktops.
-  * Files: ~/.config/monitor-ruler/config.json and, in scale mode only,
-    ~/.config/autostart/monitor-ruler.desktop
+  * Files: ~/.config/monitor-ruler/config.json; in scale mode (and offset
+    or warp mode on desktops without their own display settings service)
+    ~/.config/autostart/monitor-ruler.desktop; in warp mode
+    ~/.config/autostart/monitor-ruler-warp.desktop and
+    ~/.config/monitor-ruler/warp.pid
 """
 
 
@@ -139,13 +163,23 @@ def save_cfg(cfg):
     os.replace(tmp, CONF_FILE)
 
 
-def install_autostart():
-    os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
-    with open(AUTOSTART, "w") as f:
-        f.write("[Desktop Entry]\nType=Application\nName=monitor-ruler\n"
-                "Comment=Re-apply the physical monitor alignment once at login\n"
-                f'Exec="{SELF}" apply --yes --delay 3\n'
+def write_autostart(path, name, comment, args):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(f"[Desktop Entry]\nType=Application\nName={name}\n"
+                f"Comment={comment}\n"
+                f'Exec="{SELF}" {args}\n'
                 "NoDisplay=true\nX-GNOME-Autostart-enabled=true\n")
+
+
+def install_autostart():
+    write_autostart(AUTOSTART, APP, "Re-apply the physical monitor alignment once at login",
+                    "apply --yes --delay 3")
+
+
+def install_warp_autostart():
+    write_autostart(WARP_AUTOSTART, APP + " warp",
+                    "Keep the pointer on its physical path across the monitor edges", "warp")
 
 
 def migrate_old_name():
@@ -162,9 +196,9 @@ def migrate_old_name():
         os.remove(old_link)
 
 
-def remove_autostart():
+def remove_autostart(path=AUTOSTART):
     try:
-        os.remove(AUTOSTART)
+        os.remove(path)
     except OSError:
         pass
 
@@ -202,9 +236,11 @@ RE_OUT = re.compile(r"^(\S+) connected (primary )?(\d+)x(\d+)\+(-?\d+)\+(-?\d+) 
 RE_CUR = re.compile(r"^\s+(\d+)x(\d+)\S*\s.*\*")
 
 
-def xrandr_text():
+def xrandr_text(current=False):
+    """current: the layout as the server has it, without probing the outputs."""
     try:
-        r = subprocess.run(["xrandr", "--query"], capture_output=True, text=True)
+        r = subprocess.run(["xrandr", "--current" if current else "--query"],
+                           capture_output=True, text=True)
     except FileNotFoundError:
         die("xrandr not found - install it with: sudo apt install x11-xserver-utils")
     if r.returncode:
@@ -335,7 +371,8 @@ def get_mutter():
     return _mutter
 
 
-def read_monitors(cfg):
+def read_monitors(cfg, xr=None):
+    """xr: xrandr output already read, instead of running xrandr again."""
     if is_wayland():
         mut = get_mutter()
         if not mut:
@@ -343,7 +380,7 @@ def read_monitors(cfg):
                 "Use your desktop's display settings, or log in to an X11/Xorg session.")
         mons = mut.read(edid_mm)
     else:
-        mons = parse_xrandr(xrandr_text())
+        mons = parse_xrandr(xr if xr is not None else xrandr_text())
     if not mons:
         die("no enabled monitors found.")
     for m in mons:
@@ -512,6 +549,74 @@ def worst(mons, model, rects):
     return max((abs(v) for *_x, e in seam_errors(mons, model, rects) if e for v in e), default=0.0)
 
 
+def phys_rects(by, model):
+    """Every monitor's physical rectangle {name: (x, y, w, h)} in mm."""
+    P = phys_positions(by, model)
+    return {n: P[n] + (by[n].mm_w, by[n].mm_h) for n in P}
+
+
+def mon_at(rects, x, y):
+    for n, (rx, ry, rw, rh) in rects.items():
+        if rx <= x < rx + rw and ry <= y < ry + rh:
+            return n
+    return None
+
+
+def seam_warp(rects, phys, prev, cur, inset=1, jump=200):
+    """Where the pointer belongs after moving from `prev` to `cur` across a
+    seam. Pure maths, no X calls: rects are layout rectangles in pixels, phys
+    the physical ones in mm, both {name: (x, y, w, h)}.
+
+    Returns None when there is nothing to correct: no crossing, or a jump
+    (longer than `jump` pixels, or to a monitor that does not share the edge
+    the path left by) - a program moving the pointer, not the hand. Else
+    (name, x, y): `inset` pixels inside the monitor that physically lies
+    across that edge at that spot, or on the edge it left by if none does."""
+    a, b = mon_at(rects, *prev), mon_at(rects, *cur)
+    if a is None or b is None or a == b or max(abs(cur[0] - prev[0]), abs(cur[1] - prev[1])) > jump:
+        return None
+    ax, ay, aw, ah = rects[a]
+    p, d = (prev[0] + 0.5, prev[1] + 0.5), (cur[0] - prev[0], cur[1] - prev[1])
+    exits = []                                 # (path fraction, side) per edge crossed
+    if d[0] > 0 and cur[0] >= ax + aw:
+        exits.append(((ax + aw - p[0]) / d[0], "right"))
+    if d[0] < 0 and cur[0] < ax:
+        exits.append(((ax - p[0]) / d[0], "left"))
+    if d[1] > 0 and cur[1] >= ay + ah:
+        exits.append(((ay + ah - p[1]) / d[1], "below"))
+    if d[1] < 0 and cur[1] < ay:
+        exits.append(((ay - p[1]) / d[1], "above"))
+    if not exits:
+        return None
+    t, side = min(exits)
+    i = 1 if side in ("left", "right") else 0  # coordinate along the edge
+    j, far = 1 - i, side in ("right", "below")
+    ra, rb, pa = rects[a], rects[b], phys[a]
+    along = min(max(p[i] + t * d[i], ra[i]), ra[i] + ra[i + 2])
+    edge = ra[j] + (ra[j + 2] if far else 0)
+    if (rb[j] if far else rb[j] + rb[j + 2]) != edge or not rb[i] <= along <= rb[i] + rb[i + 2]:
+        return None                            # a jump, not a crossing
+    mm = pa[i] + (along - ra[i]) * pa[i + 2] / ra[i + 2]
+    edge_mm = pa[j] + (pa[j + 2] if far else 0)
+    best = None
+    for n, pc in phys.items():
+        if n == a or abs((pc[j] if far else pc[j] + pc[j + 2]) - edge_mm) > 0.5:
+            continue
+        depth = min(mm - pc[i], pc[i] + pc[i + 2] - mm)
+        if depth >= 0 and (best is None or depth > best[0]):
+            best = (depth, n)
+    if best:
+        n = best[1]
+        r, pc = rects[n], phys[n]
+        pos = r[i] + (mm - pc[i]) * r[i + 2] / pc[i + 2]
+        across = r[j] + inset if far else r[j] + r[j + 2] - 1 - inset
+    else:                                      # nothing physically there: stay on a
+        n, r, pos = a, ra, along
+        across = edge - 1 if far else edge
+    pos = min(max(math.floor(pos), r[i]), r[i] + r[i + 2] - 1)
+    return (n, across, pos) if i == 1 else (n, pos, across)
+
+
 # --------------------------------------------------------------------------
 # applying a layout
 # --------------------------------------------------------------------------
@@ -542,8 +647,9 @@ def xrandr_apply(plan, mons, set_scale, quiet=False):
         raise RuntimeError("xrandr: " + (r.stderr.strip() or "failed"))
 
 
-def ask_keep(seconds=15):
-    """Keep / revert countdown. Reverts unless the user says keep."""
+def ask_keep(seconds=15, tick=None):
+    """Keep / revert countdown. Reverts unless the user says keep.
+    tick: called about 250 times a second meanwhile."""
     try:
         import gi
         gi.require_version("Gtk", "3.0")
@@ -553,7 +659,12 @@ def ask_keep(seconds=15):
     except Exception:
         import select
         print(f"Keep this layout? [y/N] (reverting in {seconds} s) ", end="", flush=True)
-        ok = select.select([sys.stdin], [], [], seconds)[0]
+        end, ok = time.monotonic() + seconds, []
+        while not ok and time.monotonic() < end:
+            wait = max(0, end - time.monotonic())
+            ok = select.select([sys.stdin], [], [], min(wait, 0.004) if tick else wait)[0]
+            if tick:
+                tick()
         return bool(ok) and sys.stdin.readline().strip().lower().startswith("y")
 
     dlg = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION,
@@ -564,7 +675,7 @@ def ask_keep(seconds=15):
     dlg.set_keep_above(True)
     left = [seconds]
 
-    def tick():
+    def count():
         dlg.format_secondary_text(
             "Move the mouse across the monitor edges to try it.\n"
             f"Reverting in {left[0]} seconds.")
@@ -573,11 +684,14 @@ def ask_keep(seconds=15):
             return False
         left[0] -= 1
         return True
-    tick()
-    timer = GLib.timeout_add(1000, tick)
+    count()
+    timer = GLib.timeout_add(1000, count)
+    poll = tick and GLib.timeout_add(4, lambda: tick() or True)
     keep = dlg.run() == Gtk.ResponseType.ACCEPT
     if left[0] > 0:
         GLib.source_remove(timer)
+    if poll:
+        GLib.source_remove(poll)
     dlg.destroy()
     while Gtk.events_pending():
         Gtk.main_iteration()
@@ -589,8 +703,8 @@ def apply_layout(mons, model, mode, ref, cfg, confirm=True, quiet=False):
     say = (lambda *_a: None) if quiet else print
     was_scaled = cfg.get("applied", {}).get("mode") == "scale"
     mut = get_mutter()
-    if is_wayland() and mode == "scale":
-        raise RuntimeError("scale mode needs an X11 session; use offset mode on Wayland.")
+    if is_wayland() and mode in ("scale", "warp"):
+        raise RuntimeError(f"{mode} mode needs an X11 session; use offset mode on Wayland.")
     # On X11 the trial always goes through xrandr: a temporary change made
     # through the desktop's own service pops up the desktop's own
     # "keep these settings?" dialog on top of ours.
@@ -615,13 +729,17 @@ def apply_layout(mons, model, mode, ref, cfg, confirm=True, quiet=False):
         if confirm:
             say("Answer the desktop's own \"keep these display settings?\" dialog.")
 
-    if use_xr and confirm and not ask_keep():
-        xrandr_apply(before, mons, set_scale, quiet)
-        say("Reverted - nothing was changed.")
-        return False
+    if use_xr and confirm:
+        had_warp = stop_warp()                 # the trial shows only the mode tried
+        if not ask_keep(tick=trial_warper(mode, plan, mons, model)):
+            xrandr_apply(before, mons, set_scale, quiet)
+            if had_warp:
+                start_warp()
+            say("Reverted - nothing was changed.")
+            return False
 
     native_store = not use_xr
-    if use_xr and mode == "offset" and mut:
+    if use_xr and mode in ("offset", "warp") and mut:
         try:
             time.sleep(1.5)                    # let the desktop notice the change
             mut.apply(pos, 2)
@@ -630,14 +748,217 @@ def apply_layout(mons, model, mode, ref, cfg, confirm=True, quiet=False):
             say(f"  (could not store it in the display settings: {e})")
     if native_store:
         remove_autostart()
-        say("Saved in the desktop's own display settings - nothing needs to run at login.")
+        say("Saved in the desktop's own display settings" +
+            ("." if mode == "warp" else " - nothing needs to run at login."))
     else:
         install_autostart()
         say(f"Saved. A one-shot login entry re-applies it: {AUTOSTART}")
     cfg["layout"] = dict(model, mode=mode, reference=ref)
     cfg["applied"] = {"mode": mode, "via": "display-settings" if native_store else "xrandr"}
     save_cfg(cfg)
+    if mode == "warp":
+        install_warp_autostart()
+        start_warp()
+        say(f"The warp helper is running and starts at every login: {WARP_AUTOSTART}")
+    else:
+        stop_warp()
+        remove_autostart(WARP_AUTOSTART)
     return True
+
+
+# --------------------------------------------------------------------------
+# the warp helper: keeps the pointer on its physical path across the seams
+# --------------------------------------------------------------------------
+
+BUTTONS = 0x1f00                               # Button1Mask .. Button5Mask
+
+
+class X11:
+    """The few Xlib calls the warp helper needs, through ctypes."""
+
+    def __init__(self):
+        import ctypes as C
+        import ctypes.util
+        try:
+            lib = C.CDLL("libX11.so.6")
+        except OSError:
+            lib = C.CDLL(ctypes.util.find_library("X11") or "libX11.so")
+        U, I = C.POINTER(C.c_ulong), C.POINTER(C.c_int)
+        lib.XOpenDisplay.argtypes, lib.XOpenDisplay.restype = [C.c_char_p], C.c_void_p
+        lib.XDefaultRootWindow.argtypes, lib.XDefaultRootWindow.restype = [C.c_void_p], C.c_ulong
+        lib.XQueryPointer.argtypes = [C.c_void_p, C.c_ulong, U, U, I, I, I, I, C.POINTER(C.c_uint)]
+        lib.XWarpPointer.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong, C.c_int, C.c_int,
+                                     C.c_uint, C.c_uint, C.c_int, C.c_int]
+        lib.XFlush.argtypes = [C.c_void_p]
+        self.lib, self.C = lib, C
+        self.dpy = lib.XOpenDisplay(None)
+        if not self.dpy:
+            raise RuntimeError("cannot open the X display")
+        self.root = lib.XDefaultRootWindow(self.dpy)
+        self.out = [C.c_ulong(), C.c_ulong(), C.c_int(), C.c_int(), C.c_int(), C.c_int(), C.c_uint()]
+        self.refs = [C.byref(v) for v in self.out]
+
+    def pointer(self):
+        """(x, y, button mask), or None while the pointer is on another screen."""
+        if not self.lib.XQueryPointer(self.dpy, self.root, *self.refs):
+            return None
+        return self.out[2].value, self.out[3].value, self.out[6].value
+
+    def warp(self, x, y):
+        self.lib.XWarpPointer(self.dpy, 0, self.root, 0, 0, 0, 0, x, y)
+        self.lib.XFlush(self.dpy)
+
+
+class Warper:
+    """Polls the pointer and moves it onto its physical path when it has
+    crossed a seam. Corrects nothing until use() gives it a layout."""
+
+    def __init__(self, x11):
+        self.x11, self.rects, self.phys, self.prev, self.settle = x11, None, None, None, 0.0
+
+    def use(self, rects, phys):
+        self.rects, self.phys, self.prev = rects, phys, None
+
+    def step(self):
+        """One poll. Returns True if the pointer moved since the last one."""
+        p = self.x11.pointer()
+        if p is None:
+            self.prev = None
+            return False
+        cur, prev, buttons = p[:2], self.prev, p[2] & BUTTONS
+        self.prev = cur
+        if cur == prev:
+            return False
+        # Leave drags alone, and the moment just after our own warp.
+        if prev is None or not self.rects or buttons or time.monotonic() < self.settle:
+            return True
+        hit = seam_warp(self.rects, self.phys, prev, cur)
+        if hit and hit[1:] != cur:
+            self.x11.warp(*hit[1:])
+            self.prev, self.settle = hit[1:], time.monotonic() + 0.02
+        return True
+
+
+def warp_geometry(cfg, xr):
+    """(layout rects, physical rects) to correct with, or (None, reason)."""
+    try:
+        mons = read_monitors(cfg, xr)
+        model, saved = load_model(mons, cfg)
+    except SystemExit:
+        return None, "cannot read the monitors"
+    if len(mons) < 2:
+        return None, "only one monitor"
+    if not saved:
+        return None, "the arrangement differs from the saved measurement"
+    by = {m.name: m for m in mons}
+    return {m.name: (m.x, m.y, m.w, m.h) for m in mons}, phys_rects(by, model)
+
+
+def take_warp_lock():
+    """The single-copy lock, held for the life of the process; None if
+    another copy holds it."""
+    import fcntl
+    os.makedirs(CONF_DIR, exist_ok=True)
+    f = open(WARP_LOCK, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    f.seek(0)
+    f.truncate()
+    f.write(f"{os.getpid()}\n")
+    f.flush()
+    return f
+
+
+def warp_pid():
+    """The running helper's process id, or None."""
+    import fcntl
+    try:
+        f = open(WARP_LOCK)
+    except OSError:
+        return None
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return None                        # nobody holds it
+        except OSError:
+            pass
+        try:
+            return int(f.read().strip())
+        except ValueError:
+            return None
+
+
+def start_warp():
+    """Start the helper in the background unless it already runs."""
+    if warp_pid():
+        return
+    subprocess.Popen([sys.executable, SELF, "warp"], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def stop_warp():
+    """Stop the helper. Returns True if it was running."""
+    pid = warp_pid()
+    if not pid:
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    for _ in range(50):
+        if not warp_pid():
+            break
+        time.sleep(0.02)
+    return True
+
+
+def trial_warper(mode, rects, mons, model):
+    """For the keep/revert countdown: a poll function that corrects the
+    pointer in warp mode, so the trial shows what warp mode does."""
+    if mode != "warp":
+        return None
+    try:
+        warper = Warper(X11())
+    except (OSError, RuntimeError):
+        return None
+    warper.use(rects, phys_rects({m.name: m for m in mons}, model))
+    return warper.step
+
+
+def cmd_warp(args, cfg):
+    if is_wayland():
+        die("warp mode needs an X11 session; use offset mode on Wayland.")
+    lock = take_warp_lock()
+    if not lock:
+        die(f"the warp helper is already running (pid {warp_pid()}).")
+    try:
+        warper = Warper(X11())
+    except (OSError, RuntimeError) as e:
+        die(f"cannot talk to the X server: {e}")
+    seen, state, check, moved = None, None, 0.0, 0.0
+    while True:
+        now = time.monotonic()
+        if now >= check:                       # hotplug, xrandr, a new measurement
+            check = now + 2
+            try:
+                key = (xrandr_text(current=True), os.stat(CONF_FILE).st_mtime)
+            except (SystemExit, OSError):
+                key = None
+            if key != seen:
+                seen = key
+                rects, phys = warp_geometry(load_cfg(), key[0]) if key else (None, "no saved measurement")
+                warper.use(rects, phys if rects else None)
+                new = "correcting the pointer at the seams" if rects else f"paused: {phys}"
+                if new != state:
+                    print(f"{APP} warp: {new}", flush=True)
+                    state = new
+        if warper.step():
+            moved = now
+        time.sleep(0.004 if now - moved < 1 else 0.05)     # 250 Hz while moving
 
 
 # --------------------------------------------------------------------------
@@ -679,33 +1000,46 @@ def cmd_status(args, cfg):
     for n, l in model["links"].items():
         print("  " + describe_link(n, l))
 
-    def show(title, rects):
+    def show(title, rects, exact=False):
         print(f"\n{title}")
         for p, c, _l, e in seam_errors(mons, model, rects):
-            if e is None:
+            if exact:
+                print(f"  {p} <-> {c}: exact along the whole edge (the warp helper "
+                      "corrects the pointer)" if e else f"  {p} <-> {c}: edges do not overlap physically")
+            elif e is None:
                 print(f"  {p} <-> {c}: edges do not overlap physically")
             else:
                 print(f"  {p} <-> {c}: pointer lands {e[0]:+.1f} mm off at one end, "
                       f"{e[1]:+.1f} mm in the middle, {e[2]:+.1f} mm at the other end")
 
     now = {m.name: (m.x, m.y, m.w, m.h) for m in mons}
-    show("Current layout", now)
+    pid = warp_pid()
+    warping = bool(pid) and saved and not is_wayland()
+    show("Current layout" + ("  (warp helper running)" if warping else ""), now, exact=warping)
     was_scaled = cfg.get("applied", {}).get("mode") == "scale"
     ref = (cfg.get("layout") or {}).get("reference") or default_reference(mons)
-    for mode in ("offset", "scale"):
+    for mode in ("offset", "scale", "warp"):
         try:
             plan = plan_layout(mons, model, mode, ref, native=was_scaled)
         except ValueError as e:
             print(f"\n{mode} mode: {e}")
             continue
-        note = "sharp, no scaling" if mode == "offset" else f"uniform {next(m for m in mons if m.name == ref).dpi:.0f} DPI of {ref}"
-        show(f"With `apply --mode {mode}`  ({note})" + ("  [same as now]" if plan == now else ""), plan)
+        note = {"offset": "sharp, no scaling",
+                "scale": f"uniform {next(m for m in mons if m.name == ref).dpi:.0f} DPI of {ref}",
+                "warp": "the offset layout, sharp, plus a helper that keeps running"}[mode]
+        show(f"With `apply --mode {mode}`  ({note})" + ("  [same as now]" if plan == now else ""),
+             plan, exact=mode == "warp")
+        if mode == "warp":
+            continue
         for m in mons:
             x, y, w, h = plan[m.name]
             sc = f"  scaled x{w / m.nw:.3f}" if (w, h) != (m.nw, m.nh) else ""
             print(f"    {m.name:<10} {w}x{h}+{x}+{y}{sc}")
     ap = cfg.get("applied")
     print("\nSaved: " + (f"{ap['mode']} mode, stored via {ap['via']}" if ap else "nothing yet"))
+    print("Warp helper: " + (f"running (pid {pid})" if pid else "not running") +
+          (" - start it with `monitor-ruler warp &` or by logging in again"
+           if not pid and ap and ap["mode"] == "warp" else ""))
 
 
 # --------------------------------------------------------------------------
@@ -830,6 +1164,9 @@ class RulerApp:
                 x = plan[m.name]
                 lines.append((f"Mode: UNIFORM DPI - this monitor renders at {x[2]} x {x[3]} "
                               f"(x{x[2] / m.nw:.3f}), seams exact", 1, BLUE))
+            elif self.mode == "warp":
+                lines.append(("Mode: WARP - sharp, seams exact; a small helper keeps running "
+                              "to correct the pointer", 1, BLUE))
             else:
                 lines.append((f"Mode: OFFSET ONLY - sharp, seams exact in the middle, "
                               f"up to {w:.1f} mm off at the ends", 1, BLUE))
@@ -962,10 +1299,11 @@ class RulerApp:
             self.cfg.setdefault("sizes", {})[m.name] = round(m.diag, 2)
             self.changed()
         elif key in (Gdk.KEY_m, Gdk.KEY_M):
-            self.mode = "scale" if self.mode == "offset" else "offset"
+            order = ("offset", "scale", "warp")
+            self.mode = order[(order.index(self.mode) + 1) % len(order)]
             self.changed()
-            if self.mode == "scale" and is_wayland():
-                self.mode, self.msg = "offset", "Uniform DPI mode needs an X11 session"
+            if self.mode != "offset" and is_wayland():
+                self.mode, self.msg = "offset", "Uniform DPI and warp modes need an X11 session"
         elif key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             self.apply()
         return True
@@ -1044,7 +1382,9 @@ def cmd_apply(args, cfg):
             print(f"  {m.name:<10} {w}x{h}+{x}+{y}" + (f"  scaled x{w / m.nw:.4f}" if (w, h) != (m.nw, m.nh) else ""))
         if not is_wayland():
             print("  xrandr equivalent: " + " ".join(xrandr_cmd(plan, mons, mode == "scale" or was_scaled)))
-        print(f"  worst seam error: {worst(mons, model, plan):.1f} mm")
+        w = worst(mons, model, plan)
+        print("  worst seam error: " + (f"none with the warp helper ({w:.1f} mm without it)"
+                                        if mode == "warp" else f"{w:.1f} mm"))
         return
     try:
         apply_layout(mons, model, mode, ref, cfg, confirm=not args.yes, quiet=args.yes)
@@ -1092,13 +1432,19 @@ def cmd_reset(args, cfg):
             xrandr_apply(plan_layout(mons, model, "offset", native=True), mons, True)
         except Exception as e:
             print(f"{APP}: could not remove the scaling: {e}", file=sys.stderr)
+    stop_warp()
     remove_autostart()
+    remove_autostart(WARP_AUTOSTART)
+    for path in (CONF_FILE, WARP_LOCK):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
     try:
-        os.remove(CONF_FILE)
         os.rmdir(CONF_DIR)
     except OSError:
         pass
-    print("Removed the saved measurement and the login entry. "
+    print("Removed the saved measurement, stopped the warp helper and removed the login entries. "
           "The monitor positions stay as they are; change them in the Display settings.")
 
 
@@ -1123,10 +1469,10 @@ def main():
     sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
     sub.add_parser("status", help="show monitors, DPI, seams and what each mode would do")
     p = sub.add_parser("ruler", help="interactive on-screen rulers (the main tool)")
-    p.add_argument("--mode", choices=("offset", "scale"))
+    p.add_argument("--mode", choices=("offset", "scale", "warp"))
     p.add_argument("--reference", metavar="NAME", help="scale mode: monitor whose DPI all others take")
     p = sub.add_parser("apply", help="apply the saved layout")
-    p.add_argument("--mode", choices=("offset", "scale"))
+    p.add_argument("--mode", choices=("offset", "scale", "warp"))
     p.add_argument("--reference", metavar="NAME", help="scale mode: monitor whose DPI all others take")
     p.add_argument("--yes", action="store_true", help="no keep/revert question (for login scripts)")
     p.add_argument("--delay", type=float, default=0, metavar="SEC", help="wait before applying")
@@ -1136,7 +1482,9 @@ def main():
     p.add_argument("--offset", type=float, metavar="MM")
     p.add_argument("--diagonal", type=float, metavar="INCHES")
     p.add_argument("--size", metavar="WxH")
-    sub.add_parser("reset", help="forget everything, remove scaling and the login entry")
+    sub.add_parser("reset", help="forget everything, remove scaling, stop the warp helper "
+                   "and remove the login entries")
+    sub.add_parser("warp", help="run the warp-mode helper in the foreground (Ctrl+C stops it)")
     sub.add_parser("install", help="link the script into ~/.local/bin")
     sub.add_parser("help", help="the full guide")
     args = ap.parse_args()
@@ -1150,7 +1498,7 @@ def main():
         print("\nNext: `monitor-ruler ruler` to measure and align, `monitor-ruler help` for the guide.")
         return
     {"status": cmd_status, "ruler": cmd_ruler, "apply": cmd_apply, "set": cmd_set,
-     "reset": cmd_reset, "install": cmd_install}[args.cmd](args, cfg)
+     "reset": cmd_reset, "warp": cmd_warp, "install": cmd_install}[args.cmd](args, cfg)
 
 
 if __name__ == "__main__":
