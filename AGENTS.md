@@ -27,8 +27,9 @@ or GTK work. Import `gi` inside the functions that need it, as the script does n
 - Modes: `offset` (works everywhere), `scale` and `warp` (X11 only). `warp` is
   the one that keeps running: `Warper`, with a pid lock and a login entry under
   `~/.config/autostart`. `reset` or switching mode must stop it and remove that entry.
-- Every apply ends in the 15-second keep/revert countdown (`ask_keep`). Don't
-  add a path that changes the layout without it.
+- Every apply ends in the 15-second keep/revert countdown (`ask_keep`), except
+  `apply --yes` (for login entries) and Wayland, where the desktop shows its own
+  keep dialog. Don't add another path that changes the layout without it.
 - Settings live in `~/.config/monitor-ruler/config.json` (honours `XDG_CONFIG_HOME`).
 
 ## Conventions
@@ -40,3 +41,5 @@ or GTK work. Import `gi` inside the functions that need it, as the script does n
   step when commands, keys or modes change.
 - Target Linux Mint, Debian and Ubuntu desktops with only what they install by
   default (`xrandr`, `python3-gi`, `python3-gi-cairo`, `gir1.2-gtk-3.0`).
+- Record design decisions and their reasons in `docs/adr/` (create it when
+  the first one is worth keeping), not in the README or the `GUIDE` text.

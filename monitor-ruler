@@ -60,7 +60,7 @@ RULER KEYS
   C                centre the monitor on its neighbour
   [  ]             shrink / grow the ruler if it does not match a real
                    ruler held against the screen (fixes a wrong EDID size)
-  M                switch mode: offset -> uniform DPI -> warp
+  M                switch mode: offset -> scale -> warp
   Enter            apply (with keep / revert countdown)
   Esc or Q         quit without changing anything
 
@@ -122,8 +122,8 @@ NOTES
     TVs and projectors often report nonsense: fix with [ ] or `set`.
   * Wayland: supported on GNOME (offset mode). Other Wayland desktops are
     not supported - use their own display settings.
-  * Needs: xrandr (X11), python3-gi and gir1.2-gtk-3.0 - all installed by
-    default on Mint, Ubuntu and Debian desktops.
+  * Needs: xrandr (X11), python3-gi, python3-gi-cairo and gir1.2-gtk-3.0 -
+    all installed by default on Mint, Ubuntu and Debian desktops.
   * Files: ~/.config/monitor-ruler/config.json; in scale mode (and offset
     or warp mode on desktops without their own display settings service)
     ~/.config/autostart/monitor-ruler.desktop; in warp mode
