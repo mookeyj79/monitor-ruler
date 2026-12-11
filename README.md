@@ -4,7 +4,7 @@
 
 [Usage](#usage) · [Modes](#modes) · [Tests](#tests) · [License](LICENSE)
 
-A LittleBigMouse-style helper for Linux Mint, Debian and Ubuntu. It shows
+A [LittleBigMouse](https://github.com/mgth/LittleBigMouse)-style helper for Linux Mint, Debian and Ubuntu. It shows
 real-world rulers on every screen, you slide them until they line up across the
 bezels, and it writes a matching layout into the display settings so the mouse
 crosses between monitors where you expect. Nothing keeps running afterwards,
@@ -81,6 +81,7 @@ physical size and position; they show a 27" 1440p monitor between two 21.5"
 
 ```sh
 ./monitor-ruler status     # what you have, and how far off the seams are (read-only)
+./monitor-ruler            # the same, plus a hint at the next step
 ./monitor-ruler ruler      # the interactive rulers
 ./monitor-ruler help       # the full guide
 ./monitor-ruler warp       # the warp-mode helper, in the foreground
@@ -92,9 +93,10 @@ More commands:
 ```sh
 ./monitor-ruler apply --dry-run              # print the layout the saved measurement gives, change nothing
 ./monitor-ruler apply --yes                  # re-apply the saved layout without the countdown
+./monitor-ruler apply --yes --delay 5        # the same, after waiting 5 seconds (for login scripts)
 ./monitor-ruler set <name> --diagonal 27     # fix a monitor's size: --diagonal INCHES or --size WxH (mm)
 ./monitor-ruler set <name> --offset 12.5     # set the offset to its neighbour in mm
-./monitor-ruler reset                        # forget the measurement, stop the warp helper, remove login entries
+./monitor-ruler reset                        # undo scale mode, forget the measurement, stop the warp helper, remove login entries
 ```
 
 `ruler` and `apply` also take `--mode offset|scale|warp` and, for scale mode,
@@ -109,7 +111,7 @@ Three modes, switched with `M` in the ruler:
 |---|---|---|
 | `offset` | only moves monitors; native resolution, fully sharp; exact at the middle of each seam | the desktop's own display settings (Cinnamon, GNOME); elsewhere a one-shot login entry |
 | `scale` | also resamples every monitor to one common DPI (`xrandr --scale`), exact along the whole seam; X11 only | a one-shot login entry that runs and exits |
-| `warp` | the `offset` layout, fully sharp, plus a background helper that moves the pointer to the matching physical spot whenever it crosses a seam, so the seam is exact along its whole length; X11 only | the desktop's display settings, plus a login entry that starts the helper |
+| `warp` | the `offset` layout, fully sharp, plus a background helper that moves the pointer to the matching physical spot whenever it crosses a seam, so the seam is exact along its whole length; X11 only | where `offset` stores it, plus a login entry that starts the helper |
 
 Warp mode is the only one that keeps something running: a small process
 that checks the pointer about 250 times a second while the mouse moves and
@@ -135,7 +137,14 @@ Files it writes:
 python3 -m unittest discover tests
 ```
 
-The tests need no display or GTK.
+The tests need no display or GTK. To run one test:
+
+```sh
+python3 -m unittest tests.test_warp.SeamWarp.test_layout_is_the_readme_one
+```
+
+How the script fits together, and the conventions for changing it, are in
+[AGENTS.md](AGENTS.md).
 
 ## License
 
