@@ -12,6 +12,9 @@ python3 -m unittest tests.test_warp.SeamWarp.test_layout_is_the_readme_one  # on
 ./monitor-ruler status                                                      # read-only check on a real display
 ```
 
+The commit hook (`.githooks/pre-commit`) and CI run the same tests. Turn the
+hook on once per clone: `git config core.hooksPath .githooks`.
+
 The tests need no X display: `tests/test_warp.py` loads `monitor-ruler` as a
 module with `SourceFileLoader`, so module-level code must stay free of display
 or GTK work. Import `gi` inside the functions that need it, as the script does now.

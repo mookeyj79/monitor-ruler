@@ -137,7 +137,9 @@ Files it writes:
 python3 -m unittest discover tests
 ```
 
-The tests need no display or GTK. To run one test:
+The tests need no display or GTK, and CI runs them on every pull request. To
+run them before each commit too, turn on the hook once per clone with
+`git config core.hooksPath .githooks`. To run one test:
 
 ```sh
 python3 -m unittest tests.test_warp.SeamWarp.test_layout_is_the_readme_one

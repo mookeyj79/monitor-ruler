@@ -1,0 +1,8 @@
+#!/bin/sh
+# Runs the tests before a commit, the same ones CI runs on every pull request.
+# Turn it on once per clone:  git config core.hooksPath .githooks
+# Skip it for one commit:     git commit --no-verify
+python3 -m unittest discover -q tests || {
+    echo "pre-commit: tests failed." >&2
+    exit 1
+}
