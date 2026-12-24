@@ -11,7 +11,7 @@ crosses between monitors where you expect. Nothing keeps running afterwards,
 unless you choose warp mode.
 
 Works on X11 desktops, and on GNOME under Wayland (offset mode only). One
-Python file, no root needed.
+Python file, no root needed. Mirrored monitors are not supported.
 
 ![Three monitors showing rulers in one shared physical coordinate system](docs/ruler-layout.png)
 
@@ -37,7 +37,7 @@ Needs `xrandr`, `python3-gi`, `python3-gi-cairo` and `gir1.2-gtk-3.0`, which
 Mint, Ubuntu and Debian desktops install by default. If they are missing:
 
 ```sh
-sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0
+sudo apt install x11-xserver-utils python3-gi python3-gi-cairo gir1.2-gtk-3.0
 ```
 
 ## Quick start
@@ -50,7 +50,7 @@ sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0
 4. Press `M` to pick a mode, then `Enter` to apply. You get 15 seconds to try
    the mouse; **Keep** saves it, otherwise it reverts by itself.
 
-Every screen gets rulers in real centimetres, all measured from the same
+Every screen gets rulers in real centimeters, all measured from the same
 origin. Select a monitor and slide its ruler until the numbers and the blue
 5 cm lines carry straight on across the bezel:
 
@@ -61,8 +61,7 @@ and which keys do what:
 
 ![One screen with its ruler and information panel](docs/ruler-screen.png)
 
-*The images are rendered by the script's own drawing code and arranged by
-physical size and position; they show a 27" 1440p monitor between two 21.5"
+*The images are arranged by physical size and position. They show a 27" 1440p monitor between two 21.5"
 1080p monitors, one of them in portrait.*
 
 ### Ruler keys
@@ -71,7 +70,7 @@ physical size and position; they show a 27" 1440p monitor between two 21.5"
 |---|---|
 | `Tab` / click | select a monitor |
 | arrows / drag | slide the selected ruler 1 mm (`Shift` 10 mm, `Ctrl` 0.1 mm) |
-| `C` | centre the monitor on its neighbour |
+| `C` | center the monitor on its neighbour |
 | `[` `]` | shrink / grow the ruler when it doesn't match a real ruler held to the screen (fixes a wrong EDID size) |
 | `M` | switch mode: offset, scale, warp |
 | `Enter` | apply, with the keep/revert countdown |
@@ -127,9 +126,11 @@ Files it writes:
 
 | file | when |
 |---|---|
-| `~/.config/monitor-ruler/config.json` | always: the measurement and sizes (honours `XDG_CONFIG_HOME`) |
+| `~/.config/monitor-ruler/config.json` | when you keep a layout or use `set`: the measurement and sizes |
 | `~/.config/autostart/monitor-ruler.desktop` | scale mode, or offset and warp mode on desktops without their own display settings service |
 | `~/.config/autostart/monitor-ruler-warp.desktop`, `~/.config/monitor-ruler/warp.pid` | warp mode |
+
+If `XDG_CONFIG_HOME` is set, they go there instead of `~/.config`.
 
 ## Tests
 
@@ -144,9 +145,6 @@ run them before each commit too, turn on the hook once per clone with
 ```sh
 python3 -m unittest tests.test_warp.SeamWarp.test_layout_is_the_readme_one
 ```
-
-How the script fits together, and the conventions for changing it, are in
-[AGENTS.md](AGENTS.md).
 
 ## License
 
