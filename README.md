@@ -20,10 +20,13 @@ Python file, no root needed. Mirrored monitors are not supported.
 ```sh
 git clone https://github.com/mookeyj79/monitor-ruler.git
 cd monitor-ruler
-./monitor-ruler install    # optional: link into ~/.local/bin
+./monitor-ruler install    # optional: copy it to ~/.local/bin
 ```
 
-`install` only adds a symlink to the clone, so keep the clone where it is. If
+`install` copies the script to `~/.local/bin`, so you can delete the clone
+afterwards. To update, pull (or clone again) and run `./monitor-ruler install`
+once more. `monitor-ruler uninstall` removes the copy and the login entries, and
+keeps your measurement; run `monitor-ruler reset` first to forget that too. If
 `~/.local/bin` is not on your `PATH` yet, log out and in again, or run
 `./monitor-ruler` from the clone.
 
@@ -84,7 +87,7 @@ and which keys do what:
 ./monitor-ruler ruler      # the interactive rulers
 ./monitor-ruler help       # the full guide
 ./monitor-ruler warp       # the warp-mode helper, in the foreground
-./monitor-ruler install    # optional: link into ~/.local/bin
+./monitor-ruler install    # optional: copy it to ~/.local/bin
 ```
 
 More commands:
@@ -126,11 +129,12 @@ Files it writes:
 
 | file | when |
 |---|---|
+| `~/.local/bin/monitor-ruler` | `install` |
 | `~/.config/monitor-ruler/config.json` | when you keep a layout or use `set`: the measurement and sizes |
 | `~/.config/autostart/monitor-ruler.desktop` | scale mode, or offset and warp mode on desktops without their own display settings service |
 | `~/.config/autostart/monitor-ruler-warp.desktop`, `~/.config/monitor-ruler/warp.pid` | warp mode |
 
-If `XDG_CONFIG_HOME` is set, they go there instead of `~/.config`.
+If `XDG_CONFIG_HOME` is set, the last three rows go there instead of `~/.config`.
 
 ## Tests
 

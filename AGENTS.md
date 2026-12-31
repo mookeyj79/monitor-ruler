@@ -2,7 +2,8 @@
 
 The whole tool is one executable Python file, `monitor-ruler` (no `.py`, no
 package, standard library plus PyGObject/GTK 3). Keep it that way: users run
-it straight from the clone or through `./monitor-ruler install`.
+it straight from the clone or through `./monitor-ruler install`, which copies it
+to `~/.local/bin` (`docs/adr/0001-install-copies-the-script.md`).
 
 ## Commands
 

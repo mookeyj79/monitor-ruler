@@ -15,6 +15,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -30,6 +31,7 @@ AUTOSTART = os.path.join(
 WARP_AUTOSTART = os.path.join(os.path.dirname(AUTOSTART), APP + "-warp.desktop")
 WARP_LOCK = os.path.join(CONF_DIR, "warp.pid")
 SELF = os.path.realpath(__file__)
+INSTALLED = os.path.expanduser("~/.local/bin/" + APP)
 
 GUIDE = """\
 monitor-ruler - make the mouse cross between monitors where you expect it to
@@ -111,7 +113,10 @@ COMMANDS
                                   (Ctrl+C stops it; normally it starts at login)
   monitor-ruler reset             forget everything, remove scaling, stop the
                                   warp helper and remove the autostart entries
-  monitor-ruler install           link the script into ~/.local/bin
+  monitor-ruler install           copy the script to ~/.local/bin, or update
+                                  the copy there
+  monitor-ruler uninstall         remove that copy and the login entries, and
+                                  stop the warp helper; keeps the measurement
   monitor-ruler help              this text
 
 NOTES
@@ -163,12 +168,18 @@ def save_cfg(cfg):
     os.replace(tmp, CONF_FILE)
 
 
+def program():
+    """What login entries and the warp helper run: the installed copy when there
+    is one, so they outlive the folder this was started from."""
+    return INSTALLED if is_our_copy(INSTALLED) else SELF
+
+
 def write_autostart(path, name, comment, args):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write(f"[Desktop Entry]\nType=Application\nName={name}\n"
                 f"Comment={comment}\n"
-                f'Exec="{SELF}" {args}\n'
+                f'Exec="{program()}" {args}\n'
                 "NoDisplay=true\nX-GNOME-Autostart-enabled=true\n")
 
 
@@ -895,7 +906,7 @@ def start_warp():
     """Start the helper in the background unless it already runs."""
     if warp_pid():
         return
-    subprocess.Popen([sys.executable, SELF, "warp"], stdin=subprocess.DEVNULL,
+    subprocess.Popen([sys.executable, program(), "warp"], stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
 
@@ -1448,18 +1459,57 @@ def cmd_reset(args, cfg):
           "The monitor positions stay as they are; change them in the Display settings.")
 
 
+def is_our_copy(path):
+    """True for a regular file that is some version of this script."""
+    if os.path.islink(path) or not os.path.isfile(path):
+        return False
+    with open(path, errors="replace") as f:
+        return f'\nAPP = "{APP}"\n' in f.read()
+
+
+def is_our_link(path):
+    """True for the link into a clone that older versions installed, also when
+    the clone is gone."""
+    return os.path.islink(path) and os.path.basename(os.readlink(path)) == APP
+
+
+def refresh_login_entries():
+    """Rewrite the login entries that exist, and restart a running warp helper,
+    so both use the installed copy."""
+    if os.path.exists(AUTOSTART):
+        install_autostart()
+    if os.path.exists(WARP_AUTOSTART):
+        install_warp_autostart()
+    if stop_warp():
+        start_warp()
+
+
 def cmd_install(args, cfg):
-    dest = os.path.expanduser("~/.local/bin/" + APP)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    if os.path.lexists(dest):
-        if os.path.realpath(dest) == SELF:
-            print(f"Already installed: {dest}")
-            return
-        die(f"{dest} already exists and is something else - not touching it.")
-    os.symlink(SELF, dest)
-    print(f"Linked {dest} -> {SELF}")
-    if os.path.dirname(dest) not in os.environ.get("PATH", "").split(os.pathsep):
+    if SELF == INSTALLED:
+        die("this is the installed copy. To update it, run install from a newer download.")
+    updating = is_our_copy(INSTALLED)
+    if os.path.lexists(INSTALLED) and not updating and not is_our_link(INSTALLED):
+        die(f"{INSTALLED} already exists and is something else - not touching it.")
+    os.makedirs(os.path.dirname(INSTALLED), exist_ok=True)
+    tmp = INSTALLED + ".tmp"
+    shutil.copyfile(SELF, tmp)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, INSTALLED)
+    refresh_login_entries()
+    print(f"{'Updated' if updating else 'Installed'} {INSTALLED}. It no longer needs {SELF}.")
+    if os.path.dirname(INSTALLED) not in os.environ.get("PATH", "").split(os.pathsep):
         print("Note: ~/.local/bin is not in your PATH yet (log out and in again).")
+
+
+def cmd_uninstall(args, cfg):
+    if not is_our_copy(INSTALLED) and not is_our_link(INSTALLED):
+        die(f"not installed: {INSTALLED} is missing or something else.")
+    stop_warp()
+    remove_autostart()
+    remove_autostart(WARP_AUTOSTART)
+    os.remove(INSTALLED)
+    print(f"Removed {INSTALLED} and the login entries, and stopped the warp helper. "
+          f"Your measurement is still in {CONF_FILE}.")
 
 
 def main():
@@ -1485,7 +1535,8 @@ def main():
     sub.add_parser("reset", help="forget everything, remove scaling, stop the warp helper "
                    "and remove the login entries")
     sub.add_parser("warp", help="run the warp-mode helper in the foreground (Ctrl+C stops it)")
-    sub.add_parser("install", help="link the script into ~/.local/bin")
+    sub.add_parser("install", help="copy the script to ~/.local/bin, or update the copy there")
+    sub.add_parser("uninstall", help="remove that copy and the login entries; keeps the measurement")
     sub.add_parser("help", help="the full guide")
     args = ap.parse_args()
     if args.cmd == "help":
@@ -1498,7 +1549,8 @@ def main():
         print("\nNext: `monitor-ruler ruler` to measure and align, `monitor-ruler help` for the guide.")
         return
     {"status": cmd_status, "ruler": cmd_ruler, "apply": cmd_apply, "set": cmd_set,
-     "reset": cmd_reset, "warp": cmd_warp, "install": cmd_install}[args.cmd](args, cfg)
+     "reset": cmd_reset, "warp": cmd_warp, "install": cmd_install,
+     "uninstall": cmd_uninstall}[args.cmd](args, cfg)
 
 
 if __name__ == "__main__":
